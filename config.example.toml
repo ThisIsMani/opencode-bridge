@@ -1,0 +1,18 @@
+state_path = ".opencode-bridge/state.json"
+
+[engine]
+type = "opencode"
+
+[engine.opencode]
+mode = "managed"
+bin = "opencode"
+hostname = "127.0.0.1"
+port = 0
+model = "provider/model"
+
+[service]
+type = "slack"
+
+[service.slack]
+app_token = "xapp-your-app-token"
+bot_token = "xoxb-your-bot-token"
