@@ -16,6 +16,7 @@ impl SlackAdapter {
         &self,
         channel: &str,
         thread_ts: &str,
+        user_id: Option<&str>,
         text: &str,
     ) -> Option<InboundMessage> {
         let text = clean_mention_text(text);
@@ -25,6 +26,7 @@ impl SlackAdapter {
 
         Some(InboundMessage {
             thread: ThreadKey::new(channel, thread_ts),
+            user_id: user_id.map(ToString::to_string),
             text,
         })
     }
@@ -111,14 +113,15 @@ mod tests {
         let adapter = SlackAdapter::new(handler.clone());
 
         let inbound = adapter
-            .inbound_from_mention("C123", "1710000000.100", "<@U123> hello bridge")
+            .inbound_from_mention("C123", "1710000000.100", Some("U123"), "<@U999> hello bridge")
             .expect("mention should produce an inbound message");
         let outbound = adapter
             .handle_inbound(inbound.clone())
             .await
             .expect("handler should succeed");
 
-        assert_eq!(handler.calls(), vec![inbound]);
+        assert_eq!(handler.calls(), vec![inbound.clone()]);
+        assert_eq!(inbound.user_id.as_deref(), Some("U123"));
         assert_eq!(outbound.text, "hello back");
         assert_eq!(outbound.thread, thread);
     }
@@ -127,7 +130,7 @@ mod tests {
     fn empty_mention_text_is_ignored() {
         let adapter = SlackAdapter::new(Arc::new(MockHandler::err("should not be called")));
 
-        let inbound = adapter.inbound_from_mention("C123", "1710000000.100", "<@U123>");
+        let inbound = adapter.inbound_from_mention("C123", "1710000000.100", Some("U123"), "<@U123>");
 
         assert!(inbound.is_none());
     }

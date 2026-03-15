@@ -1,5 +1,6 @@
-use crate::engine::{Engine, StreamSink, StreamSnapshot};
-use crate::service::{InboundMessage, OutboundMessage, ProgressSink, ProgressUpdate, ServiceHandler};
+use crate::engine::{Engine, StreamSink};
+use crate::progress::ProgressUpdate;
+use crate::service::{InboundMessage, OutboundMessage, ProgressSink, ServiceHandler, ThreadProgressUpdate};
 use crate::state::SessionStore;
 use crate::types::{AppResult, ThreadKey};
 use async_trait::async_trait;
@@ -16,12 +17,12 @@ impl Bridge {
     }
 
     async fn get_or_create_session(&self, thread: &ThreadKey) -> AppResult<String> {
-        if let Some(session_id) = self.state.get(thread).await {
+        if let Some(session_id) = self.state.get_session(thread).await {
             return Ok(session_id);
         }
 
         let session_id = self.engine.create_session().await?;
-        self.state.insert(thread.clone(), session_id.clone()).await?;
+        self.state.set_session(thread.clone(), session_id.clone()).await?;
         Ok(session_id)
     }
 
@@ -75,14 +76,11 @@ struct BridgeProgressSink {
 
 #[async_trait]
 impl StreamSink for BridgeProgressSink {
-    async fn update(&self, snapshot: StreamSnapshot) -> AppResult<()> {
+    async fn update(&self, progress: ProgressUpdate) -> AppResult<()> {
         self.sink
-            .push(ProgressUpdate {
+            .push(ThreadProgressUpdate {
                 thread: self.thread.clone(),
-                status: snapshot.status,
-                reasoning: snapshot.reasoning,
-                output: snapshot.output,
-                done: snapshot.done,
+                progress,
             })
             .await
     }
@@ -91,6 +89,7 @@ impl StreamSink for BridgeProgressSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progress::ProgressUpdate;
     use crate::state::SessionStore;
     use async_trait::async_trait;
     use std::collections::{HashMap, VecDeque};
@@ -171,13 +170,7 @@ mod tests {
             sink: Arc<dyn StreamSink>,
         ) -> AppResult<String> {
             let reply = self.send(session_id, input).await?;
-            sink.update(StreamSnapshot {
-                status: "Completed".to_string(),
-                output: reply.clone(),
-                done: true,
-                ..StreamSnapshot::default()
-            })
-            .await?;
+            sink.update(ProgressUpdate::completed(reply.clone())).await?;
             Ok(reply)
         }
 

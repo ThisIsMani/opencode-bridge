@@ -1,3 +1,4 @@
+use crate::progress::ProgressUpdate;
 use crate::types::{AppResult, ThreadKey};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -5,6 +6,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundMessage {
     pub thread: ThreadKey,
+    pub user_id: Option<String>,
     pub text: String,
 }
 
@@ -15,17 +17,14 @@ pub struct OutboundMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProgressUpdate {
+pub struct ThreadProgressUpdate {
     pub thread: ThreadKey,
-    pub status: String,
-    pub reasoning: String,
-    pub output: String,
-    pub done: bool,
+    pub progress: ProgressUpdate,
 }
 
 #[async_trait]
 pub trait ProgressSink: Send + Sync {
-    async fn push(&self, update: ProgressUpdate) -> AppResult<()>;
+    async fn push(&self, update: ThreadProgressUpdate) -> AppResult<()>;
 }
 
 #[async_trait]
@@ -38,12 +37,9 @@ pub trait ServiceHandler: Send + Sync {
         sink: Arc<dyn ProgressSink>,
     ) -> AppResult<OutboundMessage> {
         let reply = self.handle_message(message.clone()).await?;
-        sink.push(ProgressUpdate {
+        sink.push(ThreadProgressUpdate {
             thread: reply.thread.clone(),
-            status: "Completed".to_string(),
-            reasoning: String::new(),
-            output: reply.text.clone(),
-            done: true,
+            progress: ProgressUpdate::completed(reply.text.clone()),
         })
         .await?;
         Ok(reply)

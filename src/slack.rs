@@ -1,6 +1,7 @@
 use crate::adapters::slack::SlackAdapter;
-use crate::config::{Config, SlackConfig};
-use crate::service::{OutboundMessage, ProgressSink, ProgressUpdate};
+use crate::config::SlackConfig;
+use crate::progress::{ProgressPhase, ProgressUpdate, TerminalState, ToolStatus};
+use crate::service::{OutboundMessage, ProgressSink, ThreadProgressUpdate};
 use crate::types::{other, AppResult, ThreadKey};
 use slack_morphism::prelude::*;
 use std::collections::HashMap;
@@ -50,15 +51,17 @@ pub async fn push_event_handler(
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| mention.origin.ts.to_string());
+            let user_id = mention.user.to_string();
             let Some(inbound) = context.adapter.inbound_from_mention(
                 &channel,
                 &thread_ts,
+                Some(&user_id),
                 mention.content.text.as_deref().unwrap_or_default(),
             ) else {
                 return Ok(());
             };
             
-            info!(channel = %channel, thread_ts = %thread_ts, "Received Slack mention");
+            info!(channel = %channel, thread_ts = %thread_ts, user_id = %user_id, "Received Slack mention");
 
             let progress_thread = ThreadKey::new(channel.clone(), thread_ts.clone());
             let progress_ts = context
@@ -156,7 +159,7 @@ struct SlackProgressSink {
 
 struct SlackProgressState {
     last_update: Option<Instant>,
-    pending: Option<ProgressUpdate>,
+    pending: Option<ThreadProgressUpdate>,
 }
 
 impl SlackProgressSink {
@@ -193,14 +196,14 @@ impl SlackProgressSink {
         Ok(())
     }
 
-    async fn publish(&self, update: ProgressUpdate) -> AppResult<()> {
+    async fn publish(&self, update: ThreadProgressUpdate) -> AppResult<()> {
         self.adapter
             .update_progress_message(
                 &self.client,
                 &self.bot_token,
                 &self.thread,
                 &self.message_ts,
-                &render_progress_message(&update),
+                &render_progress_message(&update.progress),
             )
             .await?;
 
@@ -212,11 +215,11 @@ impl SlackProgressSink {
 
 #[async_trait::async_trait]
 impl ProgressSink for SlackProgressSink {
-    async fn push(&self, update: ProgressUpdate) -> AppResult<()> {
+    async fn push(&self, update: ThreadProgressUpdate) -> AppResult<()> {
         let should_publish = {
             let mut state = self.state.lock().await;
             let now = Instant::now();
-            let should_publish = update.done
+            let should_publish = !matches!(update.progress.terminal, TerminalState::Running)
                 || state
                     .last_update
                     .is_none_or(|last_update| now.duration_since(last_update) >= STREAM_UPDATE_INTERVAL);
@@ -238,20 +241,43 @@ impl ProgressSink for SlackProgressSink {
 
 fn render_progress_message(update: &ProgressUpdate) -> String {
     let mut sections = Vec::new();
-    if !update.status.trim().is_empty() {
-        sections.push(format!("Status: {}", update.status.trim()));
+    sections.push(format!("Status: {}", render_phase(&update.phase)));
+    if !update.reasoning_preview.trim().is_empty() {
+        sections.push(format!(
+            "Thinking:\n{}",
+            trim_for_slack(update.reasoning_preview.trim())
+        ));
     }
-    if !update.reasoning.trim().is_empty() {
-        sections.push(format!("Thinking:\n{}", trim_for_slack(update.reasoning.trim())));
+    if !update.output_preview.trim().is_empty() {
+        sections.push(format!(
+            "Output:\n{}",
+            trim_for_slack(update.output_preview.trim())
+        ));
     }
-    if !update.output.trim().is_empty() {
-        sections.push(format!("Output:\n{}", trim_for_slack(update.output.trim())));
-    }
-    if update.done {
-        sections.push("Done.".to_string());
+
+    match &update.terminal {
+        TerminalState::Running => {}
+        TerminalState::Succeeded => sections.push("Done.".to_string()),
+        TerminalState::Failed { message } => {
+            sections.push(format!("Failed: {}", trim_for_slack(message.trim())));
+        }
     }
 
     trim_for_slack(&sections.join("\n\n"))
+}
+
+fn render_phase(phase: &ProgressPhase) -> String {
+    match phase {
+        ProgressPhase::Initializing => "Initializing".to_string(),
+        ProgressPhase::Working => "Working".to_string(),
+        ProgressPhase::Finalizing => "Finalizing".to_string(),
+        ProgressPhase::Tool { name, status } => match status {
+            ToolStatus::Pending => format!("Waiting on {name}"),
+            ToolStatus::Running => format!("Running {name}"),
+            ToolStatus::Completed => format!("Completed {name}"),
+            ToolStatus::Failed => format!("Failed {name}"),
+        },
+    }
 }
 
 fn render_terminal_message(text: &str, completed: bool) -> String {
@@ -278,16 +304,11 @@ fn trim_for_slack(text: &str) -> String {
 }
 
 impl SlackApp {
-    pub async fn connect(config: &Config, adapter: Arc<SlackAdapter>) -> AppResult<Self> {
-        let slack = config.service.as_slack()?;
-        Self::connect_with_config(slack, adapter).await
-    }
-
-    async fn connect_with_config(slack: &SlackConfig, adapter: Arc<SlackAdapter>) -> AppResult<Self> {
+    pub(crate) async fn connect_with_config(slack: &SlackConfig, adapter: Arc<SlackAdapter>) -> AppResult<Self> {
         let connector = SlackClientHyperConnector::new()?;
         let client = Arc::new(SlackClient::new(connector));
-        let bot_token = SlackApiToken::new(slack.bot_token.clone().into());
-        let app_token = SlackApiToken::new(slack.app_token.clone().into());
+        let bot_token = SlackApiToken::new(slack.bot_token.to_string().into());
+        let app_token = SlackApiToken::new(slack.app_token.to_string().into());
 
         let session = client.open_session(&bot_token);
         let auth = session.auth_test().await?;

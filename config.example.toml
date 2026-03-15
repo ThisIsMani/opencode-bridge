@@ -1,9 +1,9 @@
 state_path = ".opencode-bridge/state.json"
+user_secret_path = ".opencode-bridge/secrets/users.enc"
+user_secret_key_env = "OPENCODE_BRIDGE_SECRET_KEY"
 
 [engine]
 type = "opencode"
-
-[engine.opencode]
 mode = "managed"
 bin = "opencode"
 hostname = "127.0.0.1"
@@ -12,7 +12,5 @@ model = "provider/model"
 
 [service]
 type = "slack"
-
-[service.slack]
 app_token = "xapp-your-app-token"
 bot_token = "xoxb-your-bot-token"

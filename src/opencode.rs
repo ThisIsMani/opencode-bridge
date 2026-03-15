@@ -1,5 +1,6 @@
 use crate::config::{ModelSelection, OpenCodeConfig, OpenCodeConnection};
-use crate::engine::{Engine, StreamSink, StreamSnapshot};
+use crate::engine::{Engine, StreamSink};
+use crate::progress::{ProgressPhase, ProgressUpdate, TerminalState, ToolStatus};
 use crate::types::{other, AppResult};
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -48,9 +49,7 @@ enum InputKind {
 
 #[derive(Default)]
 struct StreamAccumulator {
-    status: String,
-    reasoning: String,
-    output: String,
+    progress: ProgressUpdate,
     part_types: Map<String, Value>,
 }
 
@@ -263,7 +262,10 @@ impl OpenCode {
         sink: Arc<dyn StreamSink>,
     ) -> AppResult<()> {
         let mut accumulator = StreamAccumulator {
-            status: "Working...".to_string(),
+            progress: ProgressUpdate {
+                phase: ProgressPhase::Working,
+                ..ProgressUpdate::default()
+            },
             ..StreamAccumulator::default()
         };
         let mut buffer = String::new();
@@ -287,23 +289,11 @@ impl OpenCode {
                 };
 
                 if Self::apply_event(&mut accumulator, &session_id, event)? {
-                    sink.update(StreamSnapshot {
-                        status: accumulator.status.clone(),
-                        reasoning: accumulator.reasoning.clone(),
-                        output: accumulator.output.clone(),
-                        done: true,
-                    })
-                    .await?;
+                    sink.update(accumulator.progress.clone()).await?;
                     return Ok(());
                 }
 
-                sink.update(StreamSnapshot {
-                    status: accumulator.status.clone(),
-                    reasoning: accumulator.reasoning.clone(),
-                    output: accumulator.output.clone(),
-                    done: false,
-                })
-                .await?;
+                sink.update(accumulator.progress.clone()).await?;
             }
         }
 
@@ -334,27 +324,27 @@ impl OpenCode {
 
                 match part.get("type").and_then(Value::as_str) {
                     Some("reasoning") => {
-                        accumulator.reasoning = part
+                        accumulator.progress.reasoning_preview = part
                             .get("text")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
                     }
                     Some("text") => {
-                        accumulator.output = part
+                        accumulator.progress.output_preview = part
                             .get("text")
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
                     }
                     Some("tool") => {
-                        accumulator.status = render_tool_status(part);
+                        accumulator.progress.phase = render_tool_phase(part);
                     }
                     Some("step-start") => {
-                        accumulator.status = "Working...".to_string();
+                        accumulator.progress.phase = ProgressPhase::Working;
                     }
                     Some("step-finish") => {
-                        accumulator.status = "Finalizing...".to_string();
+                        accumulator.progress.phase = ProgressPhase::Finalizing;
                     }
                     _ => {}
                 }
@@ -386,8 +376,8 @@ impl OpenCode {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                 {
-                    "reasoning" => accumulator.reasoning.push_str(delta),
-                    "text" => accumulator.output.push_str(delta),
+                    "reasoning" => accumulator.progress.reasoning_preview.push_str(delta),
+                    "text" => accumulator.progress.output_preview.push_str(delta),
                     _ => {}
                 }
 
@@ -404,20 +394,10 @@ impl OpenCode {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 match status {
-                    "busy" => accumulator.status = "Working...".to_string(),
-                    "retry" => {
-                        let attempt = event
-                            .properties
-                            .get("status")
-                            .and_then(|status| status.get("attempt"))
-                            .and_then(Value::as_i64)
-                            .unwrap_or_default();
-                        accumulator.status = format!("Retrying (attempt {attempt})...");
-                    }
+                    "busy" | "retry" => accumulator.progress.phase = ProgressPhase::Working,
                     "idle" => {
-                        if accumulator.status.is_empty() {
-                            accumulator.status = "Completed".to_string();
-                        }
+                        accumulator.progress.phase = ProgressPhase::Finalizing;
+                        accumulator.progress.terminal = TerminalState::Succeeded;
                         return Ok(true);
                     }
                     _ => {}
@@ -447,7 +427,9 @@ impl OpenCode {
                             .and_then(Value::as_str)
                     })
                     .unwrap_or("Unknown session error");
-                accumulator.status = format!("Error: {error}");
+                accumulator.progress.terminal = TerminalState::Failed {
+                    message: error.to_string(),
+                };
                 Err(other(error).into())
             }
             _ => Ok(false),
@@ -542,24 +524,40 @@ fn extract_sse_data(frame: &str) -> Option<String> {
     }
 }
 
-fn render_tool_status(part: &Value) -> String {
+fn render_tool_phase(part: &Value) -> ProgressPhase {
     let tool = part.get("tool").and_then(Value::as_str).unwrap_or("tool");
     let state = part.get("state").unwrap_or(&Value::Null);
     let status = state.get("status").and_then(Value::as_str).unwrap_or("running");
 
     match status {
-        "running" => {
-            let title = state.get("title").and_then(Value::as_str).unwrap_or(tool);
-            format!("Running {title}...")
-        }
-        "completed" => {
-            let title = state.get("title").and_then(Value::as_str).unwrap_or(tool);
-            format!("Completed {title}")
-        }
-        "error" => {
-            let error = state.get("error").and_then(Value::as_str).unwrap_or("tool failed");
-            format!("Tool error: {error}")
-        }
-        _ => format!("Waiting on {tool}..."),
+        "pending" => ProgressPhase::Tool {
+            name: tool.to_string(),
+            status: ToolStatus::Pending,
+        },
+        "running" => ProgressPhase::Tool {
+            name: state
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(tool)
+                .to_string(),
+            status: ToolStatus::Running,
+        },
+        "completed" => ProgressPhase::Tool {
+            name: state
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(tool)
+                .to_string(),
+            status: ToolStatus::Completed,
+        },
+        "error" => ProgressPhase::Tool {
+            name: state
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(tool)
+                .to_string(),
+            status: ToolStatus::Failed,
+        },
+        _ => ProgressPhase::Working,
     }
 }
